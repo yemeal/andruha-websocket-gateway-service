@@ -1,0 +1,2 @@
+# Valkey image tag in CI.
+4c50d12db66389946a40539958c4a7bd8cad0318:.github/workflows/ci.yml:generic-api-key:104
