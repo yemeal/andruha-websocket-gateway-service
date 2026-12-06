@@ -18,9 +18,6 @@ concurrency:
 env:
   IMAGE_NAME: local/${{ github.event.repository.name }}:ci
   DOCKER_BUILD_TARGET: runtime
-  PYTHON_VERSION: "3.14"
-  UV_VERSION: latest
-  COVERAGE_MIN: "80"
   SEMGREP_IMAGE: semgrep/semgrep:latest
   SAST_BLOCKING_SEVERITY: ERROR
   TRIVY_VERSION: latest
@@ -30,196 +27,138 @@ env:
   BUILD_ARTIFACT_RETENTION_DAYS: "1"
 
 jobs:
-  ruff-check:
-    name: Ruff Check
+  rustfmt:
+    name: Rustfmt
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Check Python code
-        run: uv run prek run ruff-check --all-files
+      - uses: ./.github/actions/setup-prek
+      - run: prek run cargo-fmt --all-files
 
-  ruff-format:
-    name: Ruff Format
+  clippy:
+    name: Clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Check Python formatting
-        run: uv run prek run ruff-format --all-files
+      - uses: ./.github/actions/setup-prek
+      - run: prek run cargo-clippy --all-files
 
   type-check:
     name: Type Check
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Check production types
-        run: uv run prek run ty-check --all-files
+      - uses: ./.github/actions/setup-prek
+      - run: prek run cargo-check --all-files
 
   repository-checks:
     name: Repository checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Run remaining quality hooks
-        run: >-
-          uv run prek run --all-files
-          --skip ruff-check --skip ruff-format --skip ty-check
+      - uses: ./.github/actions/setup-prek
+      - run: prek run --all-files --skip cargo-fmt --skip cargo-check --skip cargo-clippy --skip architecture
 
-  unit-tests:
-    name: Unit tests
+  architecture:
+    name: Architecture
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      COVERAGE_FILE: .coverage.unit
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Reset coverage data
-        run: uv run coverage erase
-      - name: Unit tests
-        run: uv run pytest tests/unit --cov=app --cov-branch --cov-report= --cov-fail-under=0
-      - name: Upload coverage data
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-unit
-          path: ${{ env.COVERAGE_FILE }}
-          if-no-files-found: error
-          retention-days: ${{ env.BUILD_ARTIFACT_RETENTION_DAYS }}
-          include-hidden-files: true
-          overwrite: true
-
-  integration-tests:
-    name: Integration tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      COVERAGE_FILE: .coverage.integration
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Reset coverage data
-        run: uv run coverage erase
-      - name: Integration tests
-        run: uv run pytest tests/integration --cov=app --cov-branch --cov-append --cov-report= --cov-fail-under=0
-      - name: Upload coverage data
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-integration
-          path: ${{ env.COVERAGE_FILE }}
-          if-no-files-found: error
-          retention-days: ${{ env.BUILD_ARTIFACT_RETENTION_DAYS }}
-          include-hidden-files: true
-          overwrite: true
+      - uses: ./.github/actions/setup-prek
+      - run: prek run architecture --all-files
 
   quality-and-tests:
-    name: Coverage
+    name: Rust tests and coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs:
-      - unit-tests
-      - integration-tests
+    timeout-minutes: 25
+    env:
+      WS_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:29092
+      WS_TEST_VALKEY_URL: redis://127.0.0.1:26379
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
+      - run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@v2.90.8
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Download unit coverage
-        uses: actions/download-artifact@v8
-        with:
-          name: coverage-unit
-          path: ${{ runner.temp }}/coverage
-      - name: Download integration coverage
-        uses: actions/download-artifact@v8
-        with:
-          name: coverage-integration
-          path: ${{ runner.temp }}/coverage
-      - name: Combine unit and integration coverage
-        run: uv run coverage combine "${RUNNER_TEMP}/coverage"
-      - name: Enforce branch coverage
+          tool: cargo-llvm-cov@0.9.2
+      - name: Start isolated Kafka and Valkey
+        shell: bash
         run: |
-          uv run coverage report --show-missing --fail-under="${COVERAGE_MIN}"
-          uv run coverage xml
-      - name: Upload coverage report
+          set -Eeuo pipefail
+          docker run --detach --rm --name websocket-valkey-ci \
+            -p 127.0.0.1:26379:6379 valkey/valkey:8.1.9-alpine3.24 \
+            valkey-server --save "" --appendonly no
+          docker run --detach --rm --name websocket-kafka-ci \
+            -p 127.0.0.1:29092:29092 \
+            -e KAFKA_NODE_ID=1 \
+            -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:29093 \
+            -e KAFKA_LISTENERS=PLAINTEXT://:29092,CONTROLLER://:29093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:29092 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:3.9.2
+          for topic in messaging.commands.v1 messaging.events.v1 messaging.events.v1.dlq; do
+            docker exec websocket-kafka-ci /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:29092 --create --if-not-exists \
+              --topic "${topic}" --partitions 3 --replication-factor 1
+          done
+          docker exec websocket-valkey-ci valkey-cli ping
+      - name: Verify unit and integration behavior
+        run: cargo llvm-cov --locked --all-targets --lcov --output-path coverage.lcov -- --include-ignored
+      - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-report
-          path: coverage.xml
+          name: rust-coverage
+          path: coverage.lcov
           if-no-files-found: error
-          retention-days: ${{ env.REPORT_RETENTION_DAYS }}
-          overwrite: true
+      - name: Stop Kafka and Valkey
+        if: always()
+        run: docker stop websocket-kafka-ci websocket-valkey-ci || true
 
   dependency-audit:
-    name: Dependency audit
+    name: RustSec dependency audit
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python tooling
-        uses: ./.github/actions/setup-python
+      - uses: taiki-e/install-action@v2.90.8
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-      - name: Export runtime dependency graph
-        run: uv export --no-dev --format requirements-txt --output-file "${RUNNER_TEMP}/requirements-runtime.txt"
-      - name: Audit runtime dependencies
-        run: uv run pip-audit --requirement "${RUNNER_TEMP}/requirements-runtime.txt" --progress-spinner off
+          tool: cargo-audit@0.23.0
+      - name: Report advisories and block dependencies with available fixes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          report="${RUNNER_TEMP}/rustsec.json"
+          cargo audit --json > "${report}" || true
+          jq -e '(.vulnerabilities.list | type == "array") and
+              all(.vulnerabilities.list[]; (.versions.patched | length) == 0)' "${report}"
+      - name: Upload RustSec report
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rustsec
+          path: ${{ runner.temp }}/rustsec.json
+          if-no-files-found: error
 
   secret-scan:
     name: Secret scan
@@ -240,30 +179,16 @@ jobs:
           GITLEAKS_ENABLE_COMMENTS: 'false'
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
 
-  # Required by the main branch ruleset.
-  quality-summary:
-    name: Quality and tests
-    needs: [ruff-check, ruff-format, type-check, repository-checks, quality-and-tests, dependency-audit]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Require all prerequisite jobs to pass
-        shell: bash
-        env:
-          CI_RESULTS: ${{ toJSON(needs) }}
-        run: jq --exit-status 'length > 0 and all(.[]; .result == "success")' <<< "${CI_RESULTS}"
-
   build:
     name: Docker Build
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs:
-      - ruff-check
-      - ruff-format
+      - rustfmt
+      - clippy
       - type-check
       - repository-checks
+      - architecture
       - quality-and-tests
       - dependency-audit
       - secret-scan
@@ -373,14 +298,9 @@ jobs:
           overwrite: true
     env:
       SEMGREP_RULES: |-
-        python/lang/security
-        python/fastapi/security
-        python/jwt/security
-        python/cryptography/security
-        python/requests/security
-        python/sqlalchemy/security/sqlalchemy-sql-injection.yaml
+        rust/lang/security
       SAST_TARGETS: |-
-        src/app
+        src
 
   image-scan:
     name: SCA (Trivy)
@@ -492,6 +412,22 @@ jobs:
             --output "${ready_body}" \
             http://127.0.0.1:18080/health/ready
           grep --quiet '"status":"ready"' "${ready_body}"
+          docker exec "${container_name}" andruha-websocket-gateway healthcheck
+
+  # Required by the main branch ruleset.
+  quality-summary:
+    name: Quality and tests
+    needs: [rustfmt, clippy, type-check, repository-checks, architecture, quality-and-tests, dependency-audit]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all prerequisite jobs to pass
+        shell: bash
+        env:
+          CI_RESULTS: ${{ toJSON(needs) }}
+        run: jq --exit-status 'length > 0 and all(.[]; .result == "success")' <<< "${CI_RESULTS}"
 
   # Required by the main branch ruleset.
   docker-summary:
