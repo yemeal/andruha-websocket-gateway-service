@@ -17,7 +17,6 @@ concurrency:
 
 env:
   IMAGE_NAME: local/${{ github.event.repository.name }}:ci
-  DOCKER_BUILD_TARGET: runtime
   SEMGREP_IMAGE: semgrep/semgrep:latest
   SAST_BLOCKING_SEVERITY: ERROR
   TRIVY_VERSION: latest
@@ -200,15 +199,16 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Build runtime image
-        uses: docker/build-push-action@v7
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
-          context: .
-          target: ${{ env.DOCKER_BUILD_TARGET }}
-          push: false
+          source: .
+          files: compose.build.yml
+          targets: websocket-gateway-service
           load: true
-          tags: ${{ env.IMAGE_NAME }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          set: |
+            websocket-gateway-service.tags=${{ env.IMAGE_NAME }}
+            websocket-gateway-service.cache-from=type=gha
+            websocket-gateway-service.cache-to=type=gha,mode=max
       - name: Export built image
         run: docker image save --output "${RUNNER_TEMP}/runtime-image.tar" "${IMAGE_NAME}"
       - name: Upload built image
@@ -370,7 +370,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          service_port="$(awk '/^EXPOSE / { print $2; exit }' Dockerfile)"
+          service_port=8004
           test -n "${service_port}"
 
           container_name="${GITHUB_REPOSITORY##*/}-smoke-${GITHUB_RUN_ID}"

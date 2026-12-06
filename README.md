@@ -44,11 +44,12 @@ cargo run --locked
 Для запуска в Docker соберите образ и запустите контейнер из того же каталога.
 
 ```bash
-docker build --target runtime --tag andruha/websocket-gateway-service:local .
+docker buildx bake -f compose.build.yml --load --set websocket-gateway-service.tags=andruha/websocket-gateway-service:local websocket-gateway-service
 docker run --rm -p 127.0.0.1:18004:8004 andruha/websocket-gateway-service:local
 ```
 
 HTTP-проверки контейнера доступны на `http://127.0.0.1:18004`.
+Для подключения к `/ws` смонтируйте публичные ключи, передайте `JWT_PUBLIC_KEYS` и `WS_ALLOWED_ORIGINS` и укажите адрес Valkey, доступный из контейнера. [Параметры запуска](docs/realtime.md#параметры-запуска)
 
 ## Проверки
 
