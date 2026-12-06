@@ -1,65 +1,67 @@
-# Andruha WebSocket Gateway Service
+<div align="center">
 
-## Purpose and current status
+# Andruha WebSocket Gateway
 
-This repository is the skeleton for the Andruha Messenger WebSocket Gateway Service. It contains package boundaries and operational HTTP infrastructure only. No messenger business behavior is implemented.
+Подключает клиентов Andruha к обмену сообщениями в реальном времени.
 
-## Responsibility and explicit non-responsibilities
+![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)
+![Axum](https://img.shields.io/badge/Axum-000000)
+![Apache Kafka](https://img.shields.io/badge/Kafka-231F20?logo=apachekafka&logoColor=white)
+![Valkey](https://img.shields.io/badge/Valkey-194DA6)
 
-Own realtime connections, connection routing, and online delivery in future iterations.
+</div>
 
-It does not own durable messages or read state, credentials, public profiles, media objects, or a separate Notification Service domain.
+---
 
-## Hexagonal/DDD layer map
+## Назначение
 
-- `domain`: framework-free future business model.
-- `application`: future use cases and owned ports; depends only on domain.
-- `infrastructure`: future adapters implementing application ports.
-- `entrypoints`: transport translation that will call application services.
-- `core`: configuration and cross-cutting logging only.
+- Принимает WebSocket-подключения к `/ws`, проверяет токен Identity и управляет временем жизни соединения.
+- Публикует в Kafka команды отправки сообщений и обновления квитанций. Messages отвечает за доступ к диалогам, запись данных и окончательный результат команды.
+- Читает события Messages через отдельный процесс-диспетчер и направляет уведомления к нужным соединениям через Valkey. Клиент восстанавливает состояние через HTTP-синхронизацию Messages.
 
-The dependency direction is `entrypoints -> application -> domain` and `infrastructure -> application ports -> domain`.
+## Локальная разработка
 
-## Entrypoints
+### В составе Andruha
 
-- `app.entrypoints.http.main:create_app` - FastAPI factory
-- `GET /health/live` - process liveness
-- `GET /health/ready` - initialized application readiness
-- `app.entrypoints.websocket` - empty future WebSocket transport boundary
-- `app.entrypoints.messaging` - empty future messaging transport boundary
+Нужны Docker и Docker Compose v2. Запустите backend из корня Andruha, затем проверьте готовность WebSocket Gateway. [Руководство по запуску](https://github.com/yemeal/andruha-messenger/blob/main/docs/local-development.md)
 
-No business API or transport contract is available yet.
-
-## Configuration variables
-
-- `SERVICE_NAME`, `APP_VERSION`, `APP_ENVIRONMENT`
-- `HOST`, `PORT`
-- `DEV_LOGS`, `LOG_LEVEL`, `MUTE_LOGGERS`
-
-## Liveness and readiness
-
-`GET /health/live` reports that the process is running. `GET /health/ready` reports readiness after application lifespan initialization. It intentionally performs no fake dependency probes.
-
-## Local build and run status
-
-Runtime and test dependencies are declared and locked for Python 3.14 with `uv`. The
-service can be verified from this repository with:
-
-```powershell
-uv sync
-uv run prek install
-uv run prek run --all-files
-uv run pytest
-docker build --target runtime --tag andruha/websocket-gateway-service:local .
+```bash
+docker compose exec -T websocket-gateway-service andruha-websocket-gateway healthcheck
 ```
 
-`.github/workflows/ci.yml` runs prek quality hooks, ty type checking, unit and
-integration tests, branch coverage >= 80%, runtime dependency audit, secret
-scanning, and a Docker smoke test. `.github/workflows/release.yml` publishes a
-verified image to GHCR only for a version tag. Business APIs and realtime protocols remain
-deferred.
+Клиент подключается через API Gateway по адресу `ws://localhost:8080/ws` при стандартном порте. Полный цикл команд и событий через Kafka включается профилем `messaging-realtime`. [Настройка сквозного запуска](docs/realtime.md#сквозной-запуск)
 
-## Canonical project material
+### Сервис отдельно
 
-- [Documentation](https://github.com/yemeal/andruha-messenger/tree/main/docs)
-- [Contracts](https://github.com/yemeal/andruha-messenger/tree/main/contracts)
+Для нативной сборки нужны Rustup, C/C++ toolchain, CMake, OpenSSL и zlib. Версия Rust закреплена в [rust-toolchain.toml](rust-toolchain.toml). Из каталога сервиса запустите бинарник.
+
+```bash
+cargo run --locked
+```
+
+Проверки `GET /health/live` и `GET /health/ready` доступны на `http://127.0.0.1:8004`. Адрес меняется через `HOST` и `PORT`. Для подключения к `/ws` экспортируйте `WS_ALLOWED_ORIGINS` и `JWT_PUBLIC_KEYS` с путями к публичным ключам Identity. [Пример окружения](.env.example) · [Пример запуска с ключом](docs/realtime.md#параметры-запуска)
+
+Для запуска в Docker соберите образ и запустите контейнер из того же каталога.
+
+```bash
+docker build --target runtime --tag andruha/websocket-gateway-service:local .
+docker run --rm -p 127.0.0.1:18004:8004 andruha/websocket-gateway-service:local
+```
+
+HTTP-проверки контейнера доступны на `http://127.0.0.1:18004`.
+
+## Проверки
+
+```bash
+cargo test --locked
+prek run --all-files
+prek run --stage pre-push --all-files
+```
+
+Для хуков установите `prek` 0.5.3, например через `uv tool install prek==0.5.3`. Команда `prek install` подключает хуки Git. Сетевые тесты используют выделенные Kafka и Valkey. [Инструменты качества](docs/rust-quality-tooling.md) · [Запуск сетевых тестов](docs/realtime.md#сетевые-тесты)
+
+## Документация
+
+- [Настройка и протокол WebSocket Gateway](docs/realtime.md)
+- [Документация Andruha](https://github.com/yemeal/andruha-messenger/tree/main/docs)
+- [Межсервисные контракты](https://github.com/yemeal/andruha-messenger/tree/main/contracts)
