@@ -18,6 +18,7 @@ pub(crate) struct Settings {
     pub websocket: Option<WebsocketSettings>,
     pub kafka: Option<KafkaSettings>,
     pub valkey_url: Option<String>,
+    pub messages_base_url: Option<String>,
     pub receipts_enabled: bool,
 }
 
@@ -51,11 +52,19 @@ impl Settings {
         let websocket = if gateway { websocket_settings()? } else { None };
         let kafka = kafka_settings()?;
         let valkey_url = valkey_url()?;
+        let messages_base_url = if gateway {
+            value("WS_MESSAGES_BASE_URL")?.filter(|url| !url.is_empty())
+        } else {
+            None
+        };
         if gateway && kafka.is_some() && websocket.is_none() {
             return Err("Kafka requires WebSocket authentication configuration".into());
         }
         if gateway && valkey_url.is_some() && websocket.is_none() {
             return Err("WS_VALKEY_URL requires WebSocket authentication configuration".into());
+        }
+        if messages_base_url.is_some() && valkey_url.is_none() {
+            return Err("WS_MESSAGES_BASE_URL requires WS_VALKEY_URL".into());
         }
         let (host, port) = listen_address()?;
         if matches!(kafka, Some(KafkaSettings::Loopback(_)))
@@ -77,6 +86,7 @@ impl Settings {
             websocket,
             kafka,
             valkey_url,
+            messages_base_url,
             receipts_enabled: gateway && flag("MESSAGING_RECEIPT_WRITES_ENABLED", false)?,
         })
     }

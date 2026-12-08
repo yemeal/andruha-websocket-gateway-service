@@ -6,8 +6,14 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Endpoint, protocol};
-use crate::{application::realtime::Connection, domain::Session};
+use super::{Endpoint, protocol, typing};
+use crate::{
+    application::{
+        realtime::{Connection, Notice},
+        typing::TypingChange,
+    },
+    domain::Session,
+};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
@@ -28,6 +34,7 @@ pub(super) async fn maintain(
     session: Session,
     endpoint: &Endpoint,
     mut connection: Option<Connection>,
+    access_token: Option<&str>,
 ) {
     let expires_at = Instant::from_std(session.expires_at);
     let overflow = connection
@@ -42,7 +49,7 @@ pub(super) async fn maintain(
         _ = endpoint.lifecycle.stopping.cancelled() => Err(End::Close(1012, "transport.shutdown")),
         _ = cancelled(subscription) => Err(End::Close(1013, "transport.realtime_unavailable")),
         _ = cancelled(overflow) => Err(End::Close(1013, "transport.slow_client")),
-        result = drive(&mut socket, &session, endpoint, connection.as_mut()) => result,
+        result = drive(&mut socket, &session, endpoint, connection.as_mut(), access_token) => result,
     };
     if let Err(End::Close(code, reason)) = result {
         send_close(&mut socket, code, reason).await;
@@ -64,13 +71,20 @@ async fn drive(
     session: &Session,
     endpoint: &Endpoint,
     mut connection: Option<&mut Connection>,
+    access_token: Option<&str>,
 ) -> Result<(), End> {
+    let mut typing = endpoint
+        .realtime
+        .as_ref()
+        .and_then(|realtime| realtime.typing())
+        .zip(access_token)
+        .map(|(typing, token)| typing::TypingSession::new(typing, token));
     if let Some(connection) = &connection {
         let receipts_available = endpoint
             .commands
             .as_ref()
             .is_some_and(|commands| commands.receipts_available());
-        let ready = json!({
+        let mut ready = json!({
             "type": "connection.ready.v1",
             "payload": {
                 "connectionId": connection.route.connection,
@@ -78,6 +92,9 @@ async fn drive(
                 "receiptsAvailable": receipts_available,
             },
         });
+        if typing.is_some() {
+            ready["payload"]["typingAvailable"] = true.into();
+        }
         send(socket, Message::Text(ready.to_string().into())).await?;
     }
     let mut heartbeat = Heartbeat::new();
@@ -89,9 +106,9 @@ async fn drive(
     loop {
         tokio::select! {
             frame = socket.recv() => {
-                match (frame, &endpoint.commands) {
-                    (Some(Ok(Message::Ping(_))), _) => {}
-                    (Some(Ok(Message::Pong(pong))), _) => {
+                match frame {
+                    Some(Ok(Message::Ping(_))) => {}
+                    Some(Ok(Message::Pong(pong))) => {
                         if heartbeat.confirm(&pong)
                             && let Some(connection) = &connection
                             && connection.refresh().await.is_err()
@@ -99,30 +116,49 @@ async fn drive(
                             return Err(End::Close(1013, "transport.realtime_unavailable"));
                         }
                     }
-                    (Some(Ok(Message::Text(text))), Some(commands)) => {
+                    Some(Ok(Message::Text(text))) => {
+                        let input = match protocol::Frame::parse(text.as_str()).map(protocol::Frame::into_typing) {
+                            Some(Ok(request)) => {
+                                if let (Some(typing), Some(connection)) = (&mut typing, &connection)
+                                    && let Some(reply) = typing.handle(connection, request).await
+                                {
+                                    send(socket, Message::Text(reply.to_string().into())).await?;
+                                }
+                                continue;
+                            }
+                            Some(Err(command)) => Some(command),
+                            None => None,
+                        };
+                        let Some(commands) = &endpoint.commands else {
+                            return Err(End::Close(1013, "transport.unavailable"));
+                        };
                         let connection_id = connection.as_ref().map(|connection| connection.route.connection);
-                        let reply = protocol::submit(commands, session, connection_id, text.as_str()).await;
+                        let reply = protocol::submit(commands, session, connection_id, input).await;
                         if Instant::now() >= expires_at {
                             return Err(End::Close(4401, "auth.token_expired"));
                         }
                         send(socket, Message::Text(reply.to_string().into())).await?;
                     }
-                    (Some(Ok(Message::Text(_) | Message::Binary(_))), _) => {
+                    Some(Ok(Message::Binary(_))) => {
                         return Err(End::Close(1013, "transport.unavailable"));
                     }
-                    (Some(Ok(Message::Close(_)) | Err(_)) | None, _) => return Ok(()),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return Ok(()),
                 }
             }
-            notice = async {
-                match connection.as_mut() {
-                    Some(connection) => connection.incoming.recv().await,
-                    None => pending().await,
-                }
-            } => {
-                let Some(notice) = notice else {
-                    return Err(End::Close(1013, "transport.realtime_unavailable"));
+            outbound = receive(connection.as_deref_mut()) => {
+                let text = match outbound {
+                    Some(Outbound::Notice(notice)) => {
+                        serde_json::to_string(&notice).expect("notice has only serializable fields")
+                    }
+                    Some(Outbound::Typing(change)) => {
+                        let watch = typing.as_ref().and_then(typing::TypingSession::dialog_id);
+                        let Some(notification) = typing::notification(change, watch) else {
+                            continue;
+                        };
+                        notification.to_string()
+                    }
+                    None => return Err(End::Close(1013, "transport.realtime_unavailable")),
                 };
-                let text = serde_json::to_string(&notice).expect("notice has only serializable fields");
                 send(socket, Message::Text(text.into())).await?;
             }
             _ = sleep_until(heartbeat.next), if connection.is_some() => {
@@ -134,6 +170,22 @@ async fn drive(
                 expiry_notice_sent = true;
             }
         }
+    }
+}
+
+enum Outbound {
+    Notice(Notice),
+    Typing(TypingChange),
+}
+
+async fn receive(connection: Option<&mut Connection>) -> Option<Outbound> {
+    let Some(connection) = connection else {
+        return pending().await;
+    };
+    tokio::select! {
+        biased;
+        notice = connection.incoming.recv() => notice.map(Outbound::Notice),
+        typing = connection.typing.recv() => typing.map(Outbound::Typing),
     }
 }
 

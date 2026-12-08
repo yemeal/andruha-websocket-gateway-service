@@ -2,6 +2,7 @@ mod protocol;
 mod session;
 #[cfg(test)]
 mod tests;
+mod typing;
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -116,6 +117,11 @@ async fn upgrade(
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
+    let access_token = endpoint
+        .realtime
+        .as_ref()
+        .and_then(|realtime| realtime.typing())
+        .and_then(|_| access_cookie(&headers).map(str::to_owned));
     let task = endpoint.lifecycle.sessions.token();
     let connection = match &endpoint.realtime {
         Some(realtime) => realtime.register(session.actor_id).await.map(Some),
@@ -129,7 +135,16 @@ async fn upgrade(
         .on_upgrade(move |socket| async move {
             let _task = task;
             match connection {
-                Ok(connection) => session::maintain(socket, session, &endpoint, connection).await,
+                Ok(connection) => {
+                    session::maintain(
+                        socket,
+                        session,
+                        &endpoint,
+                        connection,
+                        access_token.as_deref(),
+                    )
+                    .await;
+                }
                 Err(_) => session::reject_unavailable(socket).await,
             }
         })

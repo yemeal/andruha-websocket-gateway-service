@@ -1,6 +1,7 @@
 pub(crate) mod ports;
 pub(crate) mod realtime;
 mod submit_command;
+pub(crate) mod typing;
 
 pub(crate) use submit_command::{CommandAccepted, SubmitCommand, SubmitCommandError};
 

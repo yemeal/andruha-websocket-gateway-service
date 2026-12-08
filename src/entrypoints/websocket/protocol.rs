@@ -9,7 +9,7 @@ use crate::{
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
-enum Frame {
+pub(super) enum Frame {
     #[serde(rename = "message.send.v1")]
     Send {
         request_id: Uuid,
@@ -20,11 +20,17 @@ enum Frame {
         request_id: Uuid,
         payload: ReceiptPayload,
     },
+    #[serde(rename = "typing.watch.v1")]
+    TypingWatch { payload: WatchPayload },
+    #[serde(rename = "typing.started.v1")]
+    TypingStarted { payload: TypingPayload },
+    #[serde(rename = "typing.stopped.v1")]
+    TypingStopped { payload: TypingPayload },
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SendPayload {
+pub(super) struct SendPayload {
     dialog_id: Uuid,
     client_message_id: Uuid,
     text: Option<String>,
@@ -33,10 +39,48 @@ struct SendPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReceiptPayload {
+pub(super) struct ReceiptPayload {
     dialog_id: Uuid,
     kind: WireReceiptKind,
     through_message_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WatchPayload {
+    dialog_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TypingPayload {
+    dialog_id: Uuid,
+}
+
+pub(super) enum TypingRequest {
+    Watch(Option<Uuid>),
+    Update { dialog_id: Uuid, started: bool },
+}
+
+impl Frame {
+    pub fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    pub fn into_typing(self) -> Result<TypingRequest, Self> {
+        Ok(match self {
+            Self::TypingWatch { payload } => TypingRequest::Watch(payload.dialog_id),
+            Self::TypingStarted { payload } => TypingRequest::Update {
+                dialog_id: payload.dialog_id,
+                started: true,
+            },
+            Self::TypingStopped { payload } => TypingRequest::Update {
+                dialog_id: payload.dialog_id,
+                started: false,
+            },
+            command => return Err(command),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -50,9 +94,9 @@ pub(super) async fn submit(
     use_case: &SubmitCommand,
     session: &Session,
     connection: Option<Uuid>,
-    text: &str,
+    frame: Option<Frame>,
 ) -> Value {
-    let Ok(frame) = serde_json::from_str::<Frame>(text) else {
+    let Some(frame) = frame else {
         return error(None, "command.invalid", false);
     };
     let (request_id, dialog_id, payload) = match frame {
@@ -83,6 +127,7 @@ pub(super) async fn submit(
             };
             (request_id, payload.dialog_id, data)
         }
+        _ => return error(None, "command.invalid", false),
     };
     match use_case
         .execute(session, connection, request_id, dialog_id, payload)

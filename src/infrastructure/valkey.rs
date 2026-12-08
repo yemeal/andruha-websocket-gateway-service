@@ -5,6 +5,7 @@ use redis::{
     Client, Script,
     aio::{ConnectionManager, ConnectionManagerConfig, PubSub},
 };
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::OnceCell,
     time::{self, timeout},
@@ -14,10 +15,13 @@ use uuid::Uuid;
 use crate::{
     ServiceError,
     application::{
-        ports::{CommandLimiter, PublishError},
+        ports::{
+            CommandLimiter, PublishError, TypingOperation, TypingPublisher, TypingUnavailable,
+        },
         realtime::{
             Delivery, Lease, Realtime, Route, RouteOperation, RouteRegistry, RouteUnavailable,
         },
+        typing::TypingChange,
     },
     core::lifecycle::Lifecycle,
 };
@@ -28,6 +32,7 @@ const VALKEY_TIMEOUT: Duration = Duration::from_secs(1);
 const SUBSCRIPTION_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const SUBSCRIPTION_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_NOTICE_BYTES: usize = 1024;
+const TYPING_PUBLISH_TIMEOUT: Duration = Duration::from_millis(200);
 const COMMAND_WINDOW_MILLIS: u64 = 10_000;
 const COMMAND_LIMIT_PER_USER: u64 = 20;
 const COMMAND_LIMIT_PER_CONNECTION: u64 = 10;
@@ -95,6 +100,17 @@ pub(crate) struct Valkey {
     reserve_command: Script,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TypingDelivery {
+    target_user: Uuid,
+    dialog_id: Uuid,
+    user_id: Uuid,
+    lease_id: Uuid,
+    started: bool,
+    expires_at: i64,
+}
+
 impl Valkey {
     pub fn new(url: &str) -> Result<Self, ServiceError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -134,15 +150,25 @@ impl Valkey {
 
     pub async fn route(&self, delivery: &Delivery) -> Result<usize, RouteUnavailable> {
         let payload = serde_json::to_vec(delivery).expect("delivery has only serializable fields");
+        self.route_payload(delivery.target_user, payload, VALKEY_TIMEOUT)
+            .await
+    }
+
+    async fn route_payload(
+        &self,
+        target_user: Uuid,
+        payload: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<usize, RouteUnavailable> {
         let routing = async {
             self.route_notice
-                .key(routes_key(delivery.target_user))
+                .key(routes_key(target_user))
                 .arg(format!("{KEY_PREFIX}:gateway:"))
                 .arg(payload)
                 .invoke_async::<usize>(&mut self.manager().await?)
                 .await
         };
-        timeout(VALKEY_TIMEOUT, routing)
+        timeout(deadline, routing)
             .await
             .map_err(|_| RouteUnavailable)?
             .map_err(|_| RouteUnavailable)
@@ -219,10 +245,18 @@ async fn receive(subscription: PubSub, realtime: &Realtime) {
             message = messages.next() => {
                 let Some(message) = message else { return };
                 let payload = message.get_payload_bytes();
-                if payload.len() <= MAX_NOTICE_BYTES
-                    && let Ok(delivery) = serde_json::from_slice::<Delivery>(payload)
-                {
+                if payload.len() > MAX_NOTICE_BYTES {
+                    tracing::warn!("websocket_valkey_notice_invalid");
+                } else if let Ok(delivery) = serde_json::from_slice::<Delivery>(payload) {
                     realtime.deliver(delivery);
+                } else if let Ok(delivery) = serde_json::from_slice::<TypingDelivery>(payload) {
+                    realtime.deliver_typing(delivery.target_user, TypingChange {
+                        dialog_id: delivery.dialog_id,
+                        user_id: delivery.user_id,
+                        lease_id: delivery.lease_id,
+                        started: delivery.started,
+                        expires_at: delivery.expires_at,
+                    });
                 } else {
                     tracing::warn!("websocket_valkey_notice_invalid");
                 }
@@ -233,6 +267,26 @@ async fn receive(subscription: PubSub, realtime: &Realtime) {
                 }
             }
         }
+    }
+}
+
+impl TypingPublisher for Valkey {
+    fn publish_typing(&self, recipient: Uuid, change: TypingChange) -> TypingOperation<'_, ()> {
+        Box::pin(async move {
+            let payload = serde_json::to_vec(&TypingDelivery {
+                target_user: recipient,
+                dialog_id: change.dialog_id,
+                user_id: change.user_id,
+                lease_id: change.lease_id,
+                started: change.started,
+                expires_at: change.expires_at,
+            })
+            .map_err(|_| TypingUnavailable)?;
+            self.route_payload(recipient, payload, TYPING_PUBLISH_TIMEOUT)
+                .await
+                .map(|_| ())
+                .map_err(|_| TypingUnavailable)
+        })
     }
 }
 

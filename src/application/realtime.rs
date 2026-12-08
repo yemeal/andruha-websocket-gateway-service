@@ -10,7 +10,10 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::typing::{Typing, TypingChange};
+
 const OUTBOUND_CAPACITY: usize = 256;
+const TYPING_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Route {
@@ -93,6 +96,7 @@ pub(crate) struct Realtime {
     node: Uuid,
     registry: Arc<dyn RouteRegistry>,
     local: Mutex<Local>,
+    typing: Option<Typing>,
 }
 
 #[derive(Default)]
@@ -104,11 +108,14 @@ struct Local {
 struct Outbound {
     queue: mpsc::Sender<Notice>,
     overflow: CancellationToken,
+    typing: mpsc::Sender<TypingChange>,
+    watched_dialog: Option<Uuid>,
 }
 
 pub(crate) struct Connection {
     pub route: Route,
     pub incoming: mpsc::Receiver<Notice>,
+    pub typing: mpsc::Receiver<TypingChange>,
     pub overflow: CancellationToken,
     pub subscription: CancellationToken,
     realtime: Arc<Realtime>,
@@ -120,7 +127,17 @@ impl Realtime {
             node: Uuid::now_v7(),
             registry,
             local: Mutex::default(),
+            typing: None,
         }
+    }
+
+    pub fn with_typing(mut self, typing: Typing) -> Self {
+        self.typing = Some(typing);
+        self
+    }
+
+    pub fn typing(&self) -> Option<&Typing> {
+        self.typing.as_ref()
     }
 
     pub fn node(&self) -> Uuid {
@@ -158,17 +175,21 @@ impl Realtime {
             connection: Uuid::now_v7(),
         };
         let (queue, incoming) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (typing_outbox, typing) = mpsc::channel(TYPING_CAPACITY);
         let overflow = CancellationToken::new();
         local.users.entry(user).or_default().insert(
             route.connection,
             Outbound {
                 queue,
                 overflow: overflow.clone(),
+                typing: typing_outbox,
+                watched_dialog: None,
             },
         );
         Ok(Connection {
             route,
             incoming,
+            typing,
             overflow,
             subscription,
             realtime: self.clone(),
@@ -190,9 +211,31 @@ impl Realtime {
             }
         }
     }
+
+    pub fn deliver_typing(&self, recipient: Uuid, change: TypingChange) {
+        let local = self.local.lock().unwrap();
+        if let Some(connections) = local.users.get(&recipient) {
+            for connection in connections.values() {
+                if connection.watched_dialog == Some(change.dialog_id) {
+                    let _ = connection.typing.try_send(change);
+                }
+            }
+        }
+    }
 }
 
 impl Connection {
+    pub fn watch_typing(&self, dialog_id: Option<Uuid>) {
+        let mut local = self.realtime.local.lock().unwrap();
+        if let Some(outbound) = local
+            .users
+            .get_mut(&self.route.user)
+            .and_then(|connections| connections.get_mut(&self.route.connection))
+        {
+            outbound.watched_dialog = dialog_id;
+        }
+    }
+
     pub async fn refresh(&self) -> Result<(), RouteUnavailable> {
         self.realtime
             .registry

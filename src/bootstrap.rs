@@ -15,7 +15,7 @@ use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 use crate::{
     ServiceError,
-    application::{SubmitCommand, ports::CommandLimiter, realtime::Realtime},
+    application::{SubmitCommand, ports::CommandLimiter, realtime::Realtime, typing::Typing},
     core::{
         lifecycle::Lifecycle,
         settings::{self, KafkaSettings, Settings, WebsocketSettings},
@@ -24,7 +24,9 @@ use crate::{
         dispatcher, healthcheck, http,
         websocket::{self, Handshake},
     },
-    infrastructure::{identity::JwtVerifier, kafka::KafkaPublisher, valkey::Valkey},
+    infrastructure::{
+        identity::JwtVerifier, kafka::KafkaPublisher, messages::Messages, valkey::Valkey,
+    },
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,26 +76,32 @@ impl Application {
         brokers: Vec<SocketAddr>,
     ) -> Result<Self, ServiceError> {
         let publisher = KafkaPublisher::on_loopback(brokers).await?;
-        Self::configured(Some(policy), Some(publisher), None, true).await
+        Self::configured(Some(policy), Some(publisher), None, None, true).await
     }
 
     pub async fn with_realtime(
         policy: HandshakePolicy,
         valkey_url: &str,
     ) -> Result<Self, ServiceError> {
-        Self::configured(Some(policy), None, Some(valkey_url), false).await
+        Self::configured(Some(policy), None, Some(valkey_url), None, false).await
     }
 
     async fn configured(
         policy: Option<HandshakePolicy>,
         publisher: Option<KafkaPublisher>,
         valkey_url: Option<&str>,
+        messages_base_url: Option<&str>,
         receipts_enabled: bool,
     ) -> Result<Self, ServiceError> {
         let lifecycle = Arc::new(Lifecycle::default());
         let valkey = valkey_url.map(Valkey::new).transpose()?.map(Arc::new);
         let realtime = if let Some(valkey) = &valkey {
-            let realtime = Arc::new(Realtime::new(valkey.clone()));
+            let mut realtime = Realtime::new(valkey.clone());
+            if let Some(base_url) = messages_base_url {
+                let messages = Arc::new(Messages::new(base_url)?);
+                realtime = realtime.with_typing(Typing::new(messages, valkey.clone()));
+            }
+            let realtime = Arc::new(realtime);
             valkey
                 .clone()
                 .start_subscriber(realtime.clone(), lifecycle.clone())
@@ -218,6 +226,7 @@ async fn serve_from_env() -> Result<(), ServiceError> {
         policy,
         publisher,
         settings.valkey_url.as_deref(),
+        settings.messages_base_url.as_deref(),
         settings.receipts_enabled,
     )
     .await?;

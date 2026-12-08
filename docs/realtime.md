@@ -95,10 +95,18 @@ Valkey хранит маршрут отдельно для каждого сое
 | `message.persisted.v1` | `eventId`, `requestId`, `payload.clientMessageId`, `payload.messageId` |
 | `message.rejected.v1` | `eventId`, `requestId`, `payload.clientMessageId`, `payload.code`, `payload.retryable` |
 | `auth.expiring.v1` | Сигнал обновить токен перед истечением |
+| `typing.watched.v1` | Подтверждённый `payload.dialogId` либо `null`, если подписка снята или диалог недоступен |
+| `typing.changed.v1` | `dialogId`, `userId`, `leaseId`, `state`, `expiresAt` и остаток срока `expiresInMs` |
 
 После `connection.ready.v1`, включая переподключение, и по `sync.required.v1` клиент вызывает `GET /api/v1/dialogues/sync` со своим последним курсором. Messages повторно проверяет доступ и выдаёт актуальное состояние. Клиент дедуплицирует уведомления по `eventId` и применяет версии из sync. Результаты отправки адресованы отправителю и содержат идентификаторы и стабильные коды. Событие Kafka `group.lifecycle.v1` передаётся как `sync.required.v1`. Состав группы, её метаданные и изменения доступа клиент получает из авторизованного sync.
 
 Диспетчер подтверждает Kafka offset после передачи уведомления в Valkey, исчерпания трёх попыток маршрутизации или подтверждённой записи невалидного события в DLQ. Источник состояния для восстановления — синхронизация Messages. [Схемы межсервисных сообщений](https://github.com/yemeal/andruha-messenger/tree/main/contracts)
+
+### Набор текста в личном чате
+
+`WS_MESSAGES_BASE_URL` задаёт HTTP origin Messages во внутренней сети. При настроенном Valkey шлюз добавляет `payload.typingAvailable: true` в `connection.ready.v1`. Сокет отправляет `typing.watch.v1` с `payload.dialogId` при открытии личного чата и с `null` при закрытии. Шлюз проверяет участие через авторизованное чтение карточки Direct в Messages.
+
+`typing.started.v1` и `typing.stopped.v1` содержат только `payload.dialogId`. Начало и продление ограничены одним сигналом за три секунды на подписку. Уведомление получает собеседник на сокетах, подписанных на диалог. Valkey передаёт короткоживущие кадры через существующие каналы узлов. Очередь набора пропускает кадры при переполнении. Клиент хранит индикатор до пяти секунд и снимает сигнал каждого устройства по его `leaseId`.
 
 ## Диагностика
 
