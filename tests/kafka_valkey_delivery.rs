@@ -16,7 +16,7 @@ use rdkafka::{
     consumer::{BaseConsumer, CommitMode, Consumer},
 };
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use rskafka::{
@@ -358,7 +358,7 @@ struct Gateway {
 
 impl Gateway {
     async fn start(valkey: &str) -> Self {
-        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let key = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
         let public = key
             .to_public_key()
             .to_public_key_pem(LineEnding::LF)

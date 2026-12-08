@@ -21,7 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl"] }
 redis = { version = "1.8.3", default-features = false, features = ["connection-manager", "script", "tls-rustls-webpki-roots", "tokio-rustls-comp"] }
 rskafka = { version = "0.6", default-features = false, features = ["transport-tls"] }
@@ -38,7 +38,7 @@ uuid = { version = "1", features = ["serde", "v5", "v7"] }
 webpki-roots = "1"
 
 [dev-dependencies]
-rand = "0.8"
-rsa = "0.9"
+rand = "0.10"
+rsa = "0.10"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

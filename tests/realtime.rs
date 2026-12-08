@@ -5,7 +5,7 @@ use axum::http::header;
 use futures_util::StreamExt;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode, get_current_timestamp};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 #[ignore = "requires an isolated Valkey in WS_TEST_VALKEY_URL"]
 async fn authenticated_socket_receives_ready_after_route_registration() {
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let app = Application::with_realtime(policy(&identity), &url)
         .await
         .unwrap();
@@ -58,7 +58,7 @@ async fn socket_route_is_registered_refreshed_by_pong_and_removed_on_close() {
         .await
         .unwrap()
         .unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let address = start_gateway(&identity, &url).await;
     let actor = Uuid::now_v7();
     let mut socket = connect(address, &identity, actor).await;
@@ -133,7 +133,7 @@ async fn socket_without_a_matching_pong_closes_for_reconnect_and_removes_its_rou
         .await
         .unwrap()
         .unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let address = start_gateway(&identity, &url).await;
     let actor = Uuid::now_v7();
     let mut socket = connect(address, &identity, actor).await;
@@ -182,7 +182,7 @@ async fn socket_without_a_matching_pong_closes_for_reconnect_and_removes_its_rou
 #[ignore = "requires an isolated Valkey in WS_TEST_VALKEY_URL"]
 async fn realtime_without_kafka_reports_that_commands_use_http() {
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let address = start_gateway(&identity, &url).await;
     let mut socket = connect(address, &identity, Uuid::now_v7()).await;
 
@@ -200,7 +200,7 @@ async fn realtime_declines_disabled_commands_and_keeps_text_sending_available() 
 
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
     let broker = env::var("WS_TEST_KAFKA_BOOTSTRAP").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let key = PublicKeyFile::new(&identity);
     let (address, _gateway) = start_command_gateway(&url, &broker, &key).await;
     let mut socket = connect(address, &identity, Uuid::now_v7()).await;
@@ -260,7 +260,7 @@ async fn realtime_accepts_the_text_limit_with_json_escaped_unicode() {
 
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
     let broker = env::var("WS_TEST_KAFKA_BOOTSTRAP").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let key = PublicKeyFile::new(&identity);
     let (address, _gateway) = start_command_gateway(&url, &broker, &key).await;
     let mut socket = connect(address, &identity, Uuid::now_v7()).await;
@@ -296,7 +296,7 @@ async fn configured_gateway_reports_kafka_loss_and_recovery() {
     let kafka = MockCluster::new(1).unwrap();
     kafka.create_topic("messaging.commands.v1", 1, 1).unwrap();
     let broker = kafka.bootstrap_servers().parse().unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let gateway = Application::with_loopback_kafka(policy(&identity), vec![broker])
         .await
         .unwrap();
@@ -337,7 +337,7 @@ async fn websocket_does_not_confirm_a_command_while_the_broker_ack_is_pending() 
     let kafka = MockCluster::new(1).unwrap();
     kafka.create_topic("messaging.commands.v1", 1, 1).unwrap();
     let broker = kafka.bootstrap_servers().parse().unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let gateway = Application::with_loopback_kafka(policy(&identity), vec![broker])
         .await
         .unwrap();
@@ -442,7 +442,7 @@ async fn dispatcher_reports_when_kafka_metadata_stops_responding() {
     wait_for(StatusCode::OK).await;
 }
 
-fn policy(identity: &RsaPrivateKey) -> HandshakePolicy {
+fn policy(identity: &PrivateKey) -> HandshakePolicy {
     let public = identity
         .to_public_key()
         .to_public_key_pem(LineEnding::LF)
@@ -458,7 +458,7 @@ fn policy(identity: &RsaPrivateKey) -> HandshakePolicy {
     .unwrap()
 }
 
-async fn connect(address: SocketAddr, identity: &RsaPrivateKey, actor: Uuid) -> Client {
+async fn connect(address: SocketAddr, identity: &PrivateKey, actor: Uuid) -> Client {
     let mut jwt = Header::new(Algorithm::RS256);
     jwt.kid = Some("identity-test".into());
     jwt.typ = Some("at+jwt".into());
@@ -508,7 +508,7 @@ async fn kafka_event_reaches_all_target_sockets_on_two_nodes_without_snapshot() 
 
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
     let broker = env::var("WS_TEST_KAFKA_BOOTSTRAP").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let node_a = start_gateway(&identity, &url).await;
     let node_b = start_gateway(&identity, &url).await;
     let _dispatcher = Dispatcher::spawn(&broker, &url);
@@ -570,7 +570,7 @@ async fn kafka_event_reaches_all_target_sockets_on_two_nodes_without_snapshot() 
     );
 }
 
-async fn start_gateway(identity: &RsaPrivateKey, valkey_url: &str) -> SocketAddr {
+async fn start_gateway(identity: &PrivateKey, valkey_url: &str) -> SocketAddr {
     let app = Application::with_realtime(policy(identity), valkey_url)
         .await
         .unwrap();
@@ -625,7 +625,7 @@ async fn realtime_delivers_the_legacy_idempotency_rejection_to_its_sender() {
 
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
     let broker = env::var("WS_TEST_KAFKA_BOOTSTRAP").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let address = start_gateway(&identity, &url).await;
     let _dispatcher = Dispatcher::spawn(&broker, &url);
     let target = Uuid::now_v7();
@@ -856,7 +856,7 @@ async fn kafka_command_quota_is_shared_across_gateway_nodes() {
 
     let url = env::var("WS_TEST_VALKEY_URL").unwrap();
     let broker = env::var("WS_TEST_KAFKA_BOOTSTRAP").unwrap();
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let key = PublicKeyFile::new(&identity);
     let (a, _gateway_a) = start_command_gateway(&url, &broker, &key).await;
     let (b, _gateway_b) = start_command_gateway(&url, &broker, &key).await;
@@ -907,7 +907,7 @@ async fn kafka_command_quota_is_shared_across_gateway_nodes() {
 struct PublicKeyFile(std::path::PathBuf);
 
 impl PublicKeyFile {
-    fn new(identity: &RsaPrivateKey) -> Self {
+    fn new(identity: &PrivateKey) -> Self {
         let file = env::temp_dir().join(format!("gateway-realtime-{}.pem", Uuid::now_v7()));
         std::fs::write(
             &file,

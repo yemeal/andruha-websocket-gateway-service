@@ -5,7 +5,7 @@ use axum::http::header;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode, get_current_timestamp};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use rskafka::client::{ClientBuilder, partition::OffsetAt, partition::UnknownTopicHandling};
@@ -51,7 +51,7 @@ async fn accepts_validated_websocket_commands_after_broker_ack() {
         partitions.push((partition, offset));
     }
 
-    let identity = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let identity = PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap();
     let public = identity
         .to_public_key()
         .to_public_key_pem(LineEnding::LF)

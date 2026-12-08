@@ -5,9 +5,9 @@ use std::{
 };
 
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode, get_current_timestamp};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ fn keys(kid: &str) -> &'static SigningKeys {
         &PREVIOUS_KEYS
     };
     key_pair.get_or_init(|| {
-        let private = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let private = PrivateKey::new(&mut SysRng, 2048).unwrap();
         let signing = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let verification = private
             .to_public_key()

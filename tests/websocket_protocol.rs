@@ -6,10 +6,10 @@ use andruha_websocket_gateway::{Application, HandshakePolicy};
 use axum::http::{StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode, get_current_timestamp};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use rdkafka::{mocking::MockCluster, producer::DefaultProducerContext};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ impl Drop for Server {
 fn keys() -> &'static (EncodingKey, Vec<u8>) {
     static KEYS: OnceLock<(EncodingKey, Vec<u8>)> = OnceLock::new();
     KEYS.get_or_init(|| {
-        let private = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let private = PrivateKey::new(&mut SysRng, 2048).unwrap();
         let signing = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let public = private
             .to_public_key()

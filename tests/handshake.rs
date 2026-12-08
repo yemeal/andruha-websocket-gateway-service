@@ -4,9 +4,9 @@ use andruha_websocket_gateway::{Application, HandshakePolicy};
 use axum::http::{StatusCode, header};
 use futures_util::StreamExt;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode, get_current_timestamp};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use serde_json::json;
@@ -24,7 +24,7 @@ const ORIGIN: &str = "https://messenger.test";
 const USER_ID: &str = "9c809ae8-561b-45f7-a718-80d3e3866681";
 
 fn identity_keys() -> (EncodingKey, DecodingKey) {
-    let private = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let private = PrivateKey::new(&mut SysRng, 2048).unwrap();
     let signing_pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
     let public_pem = private
         .to_public_key()
