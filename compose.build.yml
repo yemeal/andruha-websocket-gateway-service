@@ -1,0 +1,13 @@
+services:
+  websocket-gateway-service:
+    build:
+      context: .
+      target: runtime
+      x-bake:
+        no-cache-filter: [base]
+      additional_contexts:
+        rust-base: docker-image://${WEBSOCKET_RUST_IMAGE:-docker.io/library/rust:1.100.1-slim-bookworm}
+      args:
+        APP_UID: "${WEBSOCKET_APP_UID:-10001}"
+        APP_GID: "${WEBSOCKET_APP_GID:-10001}"
+        BIND_HOST: "${WEBSOCKET_BIND_HOST:-0.0.0.0}"

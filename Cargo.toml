@@ -1,0 +1,44 @@
+[package]
+name = "andruha-websocket-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+dbg_macro = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "tokio", "ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "ssl"] }
+redis = { version = "1.8.3", default-features = false, features = ["connection-manager", "script", "tls-rustls-webpki-roots", "tokio-rustls-comp"] }
+rskafka = { version = "0.6", default-features = false, features = ["transport-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http = { version = "0.7.1", features = ["catch-panic", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["serde", "v5", "v7"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+rand = "0.10"
+rsa = "0.10"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }

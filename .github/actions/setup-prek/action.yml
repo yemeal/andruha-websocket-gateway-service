@@ -1,0 +1,9 @@
+name: Set up prek
+description: Install the pinned Git hook runner used by the gateway.
+runs:
+  using: composite
+  steps:
+    - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+      with:
+        prek-version: '0.5.3'
+        install-only: true

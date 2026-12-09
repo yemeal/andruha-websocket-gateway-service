@@ -1,0 +1,69 @@
+id: inner-layer-adapters
+language: Rust
+severity: error
+message: Domain and application use ports and domain types. Move adapter references to the boundary.
+files:
+  - src/{domain,application}/**/*.rs
+rule:
+  all:
+    - kind: identifier
+    - regex: '^(?:r#)?(?:axum|hyper|hyper_util|jsonwebtoken|rdkafka|redis|rskafka|rustls|tower|tower_http|webpki_roots)$'
+    - any:
+        - inside: {kind: use_declaration, stopBy: end}
+        - inside: {kind: extern_crate_declaration, field: name}
+        - inside: {kind: scoped_identifier, field: path}
+        - inside: {kind: scoped_type_identifier, field: path}
+        - inside: {kind: scoped_identifier, field: name, regex: '^::'}
+---
+id: inner-layer-outer-modules
+language: Rust
+severity: error
+message: Domain and application depend inward. Move configuration and adapter access to the composition root or a boundary.
+files:
+  - src/{domain,application}/**/*.rs
+rule:
+  any:
+    - all:
+        - any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+        - has:
+            field: path
+            regex: '^(?:crate|super(?:\s*::\s*super)*)$'
+        - has:
+            field: name
+            regex: '^(?:r#)?(?:bootstrap|core|entrypoints|infrastructure|Application|HandshakePolicy|ServiceError|run)$'
+    - all:
+        - any:
+            - kind: identifier
+            - kind: scoped_identifier
+            - kind: scoped_use_list
+            - kind: use_as_clause
+            - kind: use_wildcard
+        - regex: '^(?:r#)?(?:bootstrap|core|entrypoints|infrastructure|Application|HandshakePolicy|ServiceError|run)\b'
+        - inside:
+            kind: use_list
+            inside:
+              kind: scoped_use_list
+              field: list
+              has:
+                field: path
+                regex: '^(?:crate|super(?:\s*::\s*super)*)$'
+---
+id: domain-runtime
+language: Rust
+severity: error
+message: Keep domain independent of application, runtime and wire formats.
+files:
+  - src/domain/**/*.rs
+rule:
+  all:
+    - kind: identifier
+    - regex: '^(?:r#)?(?:application|serde|serde_json|tokio|tokio_util|tracing)$'
+    - any:
+        - inside: {kind: use_declaration, stopBy: end}
+        - inside: {kind: extern_crate_declaration, field: name}
+        - inside: {kind: scoped_identifier, field: path}
+        - inside: {kind: scoped_type_identifier, field: path}
+        - inside: {kind: scoped_identifier, field: name}
+        - inside: {kind: scoped_type_identifier, field: name}

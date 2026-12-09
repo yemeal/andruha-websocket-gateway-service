@@ -1,4 +1,7 @@
 .env
+/target/
+*.profraw
+coverage.lcov
 .venv/
 __pycache__/
 *.py[cod]
