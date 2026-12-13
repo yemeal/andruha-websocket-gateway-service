@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ServiceError,
-    application::realtime::Delivery,
+    application::{realtime::Delivery, typing::GroupTyping},
     core::{lifecycle::Lifecycle, settings::KafkaSettings},
     infrastructure::{
         kafka_events::{EventReader, EventTopicProbe, dispatch_event},
@@ -112,16 +112,22 @@ async fn consume(
             record = reader.receive() => record?,
         };
         match dispatch_event::for_delivery(record.key(), record.payload().unwrap_or_default()) {
-            Ok(delivery) => route_with_retry(valkey, &delivery).await,
+            Ok(event) => {
+                let delivery = Delivery {
+                    target_user: event.target_user,
+                    notice: event.notice,
+                };
+                route_with_retry(valkey, &delivery, event.group_revision).await;
+            }
             Err(failure) => reader.quarantine(&record, failure).await?,
         }
         reader.acknowledge(&record)?;
     }
 }
 
-async fn route_with_retry(valkey: &Valkey, delivery: &Delivery) {
+async fn route_with_retry(valkey: &Valkey, delivery: &Delivery, group: Option<GroupTyping>) {
     for attempt in 1..=ROUTING_ATTEMPTS {
-        if let Ok(recipients) = valkey.route(delivery).await {
+        if let Ok(recipients) = valkey.route(delivery, group).await {
             tracing::debug!(recipients, "websocket_event_routing_completed");
             return;
         }

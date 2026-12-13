@@ -10,6 +10,11 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(super) enum Frame {
+    #[serde(rename = "sync.request.v1")]
+    Sync {
+        request_id: Uuid,
+        payload: SyncPayload,
+    },
     #[serde(rename = "message.send.v1")]
     Send {
         request_id: Uuid,
@@ -26,6 +31,22 @@ pub(super) enum Frame {
     TypingStarted { payload: TypingPayload },
     #[serde(rename = "typing.stopped.v1")]
     TypingStopped { payload: TypingPayload },
+    #[serde(rename = "presence.watch.v1")]
+    PresenceWatch {
+        request_id: Uuid,
+        payload: PresencePayload,
+    },
+    #[serde(rename = "presence.list.watch.v1")]
+    PresenceListWatch {
+        request_id: Uuid,
+        payload: PresenceListPayload,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SyncPayload {
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +70,8 @@ pub(super) struct ReceiptPayload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct WatchPayload {
     dialog_id: Option<Uuid>,
+    include_list: Option<bool>,
+    group_revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -57,9 +80,29 @@ pub(super) struct TypingPayload {
     dialog_id: Uuid,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PresencePayload {
+    pub dialog_id: Option<Uuid>,
+    pub member_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PresenceListPayload {
+    pub dialog_ids: Vec<Uuid>,
+}
+
 pub(super) enum TypingRequest {
-    Watch(Option<Uuid>),
-    Update { dialog_id: Uuid, started: bool },
+    Watch {
+        dialog_id: Option<Uuid>,
+        include_list: Option<bool>,
+        group_revision: Option<u64>,
+    },
+    Update {
+        dialog_id: Uuid,
+        started: bool,
+    },
 }
 
 impl Frame {
@@ -69,7 +112,11 @@ impl Frame {
 
     pub fn into_typing(self) -> Result<TypingRequest, Self> {
         Ok(match self {
-            Self::TypingWatch { payload } => TypingRequest::Watch(payload.dialog_id),
+            Self::TypingWatch { payload } => TypingRequest::Watch {
+                dialog_id: payload.dialog_id,
+                include_list: payload.include_list,
+                group_revision: payload.group_revision,
+            },
             Self::TypingStarted { payload } => TypingRequest::Update {
                 dialog_id: payload.dialog_id,
                 started: true,
@@ -165,7 +212,7 @@ fn accepted(acceptance: CommandAccepted) -> Value {
     json!({"type": "command.accepted.v1", "requestId": acceptance.request_id, "payload": payload})
 }
 
-fn error(request_id: Option<Uuid>, code: &'static str, retryable: bool) -> Value {
+pub(super) fn error(request_id: Option<Uuid>, code: &'static str, retryable: bool) -> Value {
     json!({
         "type": "error.v1",
         "requestId": request_id,

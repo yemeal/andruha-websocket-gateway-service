@@ -10,7 +10,10 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::typing::{Typing, TypingChange};
+use super::{
+    presence::Presence,
+    typing::{GroupTyping, Typing, TypingChange},
+};
 
 const OUTBOUND_CAPACITY: usize = 256;
 const TYPING_CAPACITY: usize = 8;
@@ -37,6 +40,10 @@ pub(crate) type RouteOperation<'a, T> =
 
 pub(crate) trait RouteRegistry: Send + Sync {
     fn update(&self, route: Route, lease: Lease) -> RouteOperation<'_, ()>;
+
+    fn close(&self, route: Route, _confirmed: bool) -> RouteOperation<'_, ()> {
+        self.update(route, Lease::Remove)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -97,12 +104,26 @@ pub(crate) struct Realtime {
     registry: Arc<dyn RouteRegistry>,
     local: Mutex<Local>,
     typing: Option<Typing>,
+    journal: Option<super::sync::ReadJournal>,
+    presence: Option<Arc<Presence>>,
 }
 
 #[derive(Default)]
 struct Local {
     subscription: Option<CancellationToken>,
     users: HashMap<Uuid, HashMap<Uuid, Outbound>>,
+    groups: HashMap<GroupTyping, HashMap<Uuid, (Uuid, mpsc::Sender<TypingChange>)>>,
+}
+
+impl Local {
+    fn remove_group_watch(&mut self, group: GroupTyping, connection: Uuid) {
+        if let Some(watchers) = self.groups.get_mut(&group) {
+            watchers.remove(&connection);
+            if watchers.is_empty() {
+                self.groups.remove(&group);
+            }
+        }
+    }
 }
 
 struct Outbound {
@@ -110,6 +131,8 @@ struct Outbound {
     overflow: CancellationToken,
     typing: mpsc::Sender<TypingChange>,
     watched_dialog: Option<Uuid>,
+    typing_list: bool,
+    typing_group: Option<GroupTyping>,
 }
 
 pub(crate) struct Connection {
@@ -128,6 +151,8 @@ impl Realtime {
             registry,
             local: Mutex::default(),
             typing: None,
+            journal: None,
+            presence: None,
         }
     }
 
@@ -138,6 +163,24 @@ impl Realtime {
 
     pub fn typing(&self) -> Option<&Typing> {
         self.typing.as_ref()
+    }
+
+    pub fn with_journal(mut self, journal: super::sync::ReadJournal) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    pub fn journal(&self) -> Option<&super::sync::ReadJournal> {
+        self.journal.as_ref()
+    }
+
+    pub fn with_presence(mut self, presence: Arc<Presence>) -> Self {
+        self.presence = Some(presence);
+        self
+    }
+
+    pub fn presence(&self) -> Option<&Presence> {
+        self.presence.as_deref()
     }
 
     pub fn node(&self) -> Uuid {
@@ -160,7 +203,7 @@ impl Realtime {
             .update(connection.route, Lease::Register)
             .await?;
         if connection.subscription.is_cancelled() {
-            connection.unregister().await;
+            connection.unregister(false).await;
             return Err(RouteUnavailable);
         }
         Ok(connection)
@@ -184,6 +227,8 @@ impl Realtime {
                 overflow: overflow.clone(),
                 typing: typing_outbox,
                 watched_dialog: None,
+                typing_list: false,
+                typing_group: None,
             },
         );
         Ok(Connection {
@@ -216,8 +261,19 @@ impl Realtime {
         let local = self.local.lock().unwrap();
         if let Some(connections) = local.users.get(&recipient) {
             for connection in connections.values() {
-                if connection.watched_dialog == Some(change.dialog_id) {
+                if connection.typing_list || connection.watched_dialog == Some(change.dialog_id) {
                     let _ = connection.typing.try_send(change);
+                }
+            }
+        }
+    }
+
+    pub fn deliver_group_typing(&self, group: GroupTyping, change: TypingChange) {
+        let local = self.local.lock().unwrap();
+        if let Some(watchers) = local.groups.get(&group) {
+            for (user, queue) in watchers.values() {
+                if *user != change.user_id {
+                    let _ = queue.try_send(change);
                 }
             }
         }
@@ -225,7 +281,12 @@ impl Realtime {
 }
 
 impl Connection {
-    pub fn watch_typing(&self, dialog_id: Option<Uuid>) {
+    pub fn watch_typing(
+        &self,
+        dialog_id: Option<Uuid>,
+        include_list: bool,
+        group: Option<GroupTyping>,
+    ) {
         let mut local = self.realtime.local.lock().unwrap();
         if let Some(outbound) = local
             .users
@@ -233,6 +294,22 @@ impl Connection {
             .and_then(|connections| connections.get_mut(&self.route.connection))
         {
             outbound.watched_dialog = dialog_id;
+            outbound.typing_list = include_list;
+            let previous = std::mem::replace(&mut outbound.typing_group, group);
+            if previous == group {
+                return;
+            }
+            let queue = outbound.typing.clone();
+            if let Some(previous) = previous {
+                local.remove_group_watch(previous, self.route.connection);
+            }
+            if let Some(group) = group {
+                local
+                    .groups
+                    .entry(group)
+                    .or_default()
+                    .insert(self.route.connection, (self.route.user, queue));
+            }
         }
     }
 
@@ -243,11 +320,11 @@ impl Connection {
             .await
     }
 
-    pub async fn unregister(&self) {
+    pub async fn unregister(&self, confirmed: bool) {
         if self
             .realtime
             .registry
-            .update(self.route, Lease::Remove)
+            .close(self.route, confirmed)
             .await
             .is_err()
         {
@@ -260,9 +337,14 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let mut local = self.realtime.local.lock().unwrap();
         if let Some(connections) = local.users.get_mut(&self.route.user) {
-            connections.remove(&self.route.connection);
+            let group = connections
+                .remove(&self.route.connection)
+                .and_then(|outbound| outbound.typing_group);
             if connections.is_empty() {
                 local.users.remove(&self.route.user);
+            }
+            if let Some(group) = group {
+                local.remove_group_watch(group, self.route.connection);
             }
         }
     }
