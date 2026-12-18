@@ -77,10 +77,13 @@ fn attachment_only_send_preserves_the_order_of_four_distinct_ids() {
 }
 
 #[test]
-fn send_rejects_repeated_attachment_ids_and_a_fifth_attachment() {
+fn send_accepts_ten_attachments_but_rejects_duplicates_and_an_eleventh() {
     let repeated = vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(1)];
     assert!(CommandPayload::send(CLIENT_MESSAGE_ID, None, repeated).is_none());
 
-    let five = (1..=5).map(Uuid::from_u128).collect();
-    assert!(CommandPayload::send(CLIENT_MESSAGE_ID, None, five).is_none());
+    let ten = (1..=10).map(Uuid::from_u128).collect();
+    assert!(CommandPayload::send(CLIENT_MESSAGE_ID, None, ten).is_some());
+
+    let eleven = (1..=11).map(Uuid::from_u128).collect();
+    assert!(CommandPayload::send(CLIENT_MESSAGE_ID, None, eleven).is_none());
 }

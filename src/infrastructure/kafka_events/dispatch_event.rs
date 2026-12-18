@@ -5,7 +5,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use crate::application::realtime::{Delivery, Notice, Persisted, Rejected, RejectionCode};
+use crate::application::{
+    realtime::{Notice, Persisted, Rejected, RejectionCode},
+    typing::GroupTyping,
+};
+use crate::domain::MAX_MESSAGE_ATTACHMENTS;
 
 #[cfg(test)]
 #[path = "../../application/dispatch_event/tests.rs"]
@@ -19,7 +23,6 @@ mod contract_tests;
 
 const MESSAGES_PRODUCER: &str = "andruha-messages-dialogues-service";
 const MAX_SNAPSHOT_TEXT_LENGTH: usize = 4096;
-const MAX_SNAPSHOT_ATTACHMENTS: usize = 4;
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -84,7 +87,7 @@ impl MessageSnapshot {
         let length = self.text.as_ref().map_or(0, |text| text.chars().count());
         if DateTime::parse_from_rfc3339(&self.sent_at).is_err()
             || length > MAX_SNAPSHOT_TEXT_LENGTH
-            || self.attachments.len() > MAX_SNAPSHOT_ATTACHMENTS
+            || self.attachments.len() > MAX_MESSAGE_ATTACHMENTS
             || (length == 0 && self.attachments.is_empty())
             || self
                 .attachments
@@ -221,11 +224,11 @@ struct ReceiptCheckpoint {
 #[serde(deny_unknown_fields)]
 struct GroupLifecycle {
     #[serde(rename = "targetUserId")]
-    _target_user: Uuid,
+    target_user: Uuid,
     #[serde(rename = "dialogId")]
-    _dialog_id: Uuid,
+    dialog_id: Uuid,
     #[serde(rename = "groupVersion")]
-    _group_version: NonZeroU64,
+    group_version: NonZeroU64,
     #[serde(rename = "changeType")]
     _change_type: GroupChange,
 }
@@ -246,7 +249,14 @@ enum GroupChange {
     OwnershipTransferred,
 }
 
-pub(crate) fn for_delivery(key: Option<&[u8]>, raw: &[u8]) -> Result<Delivery, InvalidEvent> {
+#[derive(Debug)]
+pub(crate) struct EventRoute {
+    pub target_user: Uuid,
+    pub notice: Notice,
+    pub group_revision: Option<GroupTyping>,
+}
+
+pub(crate) fn for_delivery(key: Option<&[u8]>, raw: &[u8]) -> Result<EventRoute, InvalidEvent> {
     let event: Envelope<'_> = serde_json::from_slice(raw).map_err(|error| {
         if error.is_data() {
             InvalidEvent {
@@ -279,6 +289,7 @@ pub(crate) fn for_delivery(key: Option<&[u8]>, raw: &[u8]) -> Result<Delivery, I
     let event_id = event.event_id;
     let request_id = event.correlation_id;
     let payload = event.payload;
+    let mut group_revision = None;
     let notice = match (event.event_type.as_str(), event.schema_version) {
         ("message.created.v1", 1) => {
             decode_payload::<MessageCreated>(payload)?
@@ -327,7 +338,14 @@ pub(crate) fn for_delivery(key: Option<&[u8]>, raw: &[u8]) -> Result<Delivery, I
             Notice::SyncRequired { event_id }
         }
         ("group.lifecycle.v1", 1) => {
-            decode_payload::<GroupLifecycle>(payload)?;
+            let group = decode_payload::<GroupLifecycle>(payload)?;
+            if group.target_user != target_user {
+                return Err(INVALID_PAYLOAD);
+            }
+            group_revision = Some(GroupTyping {
+                dialog_id: group.dialog_id,
+                revision: group.group_version.get(),
+            });
             Notice::SyncRequired { event_id }
         }
         ("receipt.watermark_advanced.v1", 1) => {
@@ -350,9 +368,10 @@ pub(crate) fn for_delivery(key: Option<&[u8]>, raw: &[u8]) -> Result<Delivery, I
             });
         }
     };
-    Ok(Delivery {
+    Ok(EventRoute {
         target_user,
         notice,
+        group_revision,
     })
 }
 

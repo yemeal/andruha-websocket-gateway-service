@@ -10,26 +10,56 @@ use std::{
 
 use axum::{Router, http::HeaderValue};
 use jsonwebtoken::DecodingKey;
-use tokio::{net::TcpListener, signal, time::timeout};
+use tokio::{
+    net::TcpListener,
+    signal,
+    time::{self, MissedTickBehavior, timeout},
+};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 use crate::{
     ServiceError,
-    application::{SubmitCommand, ports::CommandLimiter, realtime::Realtime, typing::Typing},
+    application::{
+        SubmitCommand, ports::CommandLimiter, presence::Presence, realtime::Realtime,
+        typing::Typing,
+    },
     core::{
         lifecycle::Lifecycle,
-        settings::{self, KafkaSettings, Settings, WebsocketSettings},
+        settings::{self, KafkaSettings, PresenceSettings, Settings, WebsocketSettings},
     },
     entrypoints::{
         dispatcher, healthcheck, http,
         websocket::{self, Handshake},
     },
     infrastructure::{
-        identity::JwtVerifier, kafka::KafkaPublisher, messages::Messages, valkey::Valkey,
+        identity::JwtVerifier, kafka::KafkaPublisher, messages::Messages,
+        profile_presence::ProfilePresence, valkey::Valkey,
     },
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PRESENCE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+async fn flush_presence(presence: Arc<Presence>, stopping: CancellationToken) {
+    let mut tick = time::interval(PRESENCE_FLUSH_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut unavailable = false;
+    loop {
+        tokio::select! {
+            _ = stopping.cancelled() => return,
+            _ = tick.tick() => {
+                let failed = presence.flush().await.is_err();
+                if failed && !unavailable {
+                    tracing::warn!("websocket_presence_flush_unavailable");
+                } else if unavailable && !failed {
+                    tracing::info!("websocket_presence_flush_recovered");
+                }
+                unavailable = failed;
+            }
+        }
+    }
+}
 
 pub struct HandshakePolicy(Handshake);
 
@@ -76,14 +106,23 @@ impl Application {
         brokers: Vec<SocketAddr>,
     ) -> Result<Self, ServiceError> {
         let publisher = KafkaPublisher::on_loopback(brokers).await?;
-        Self::configured(Some(policy), Some(publisher), None, None, true).await
+        Self::configured(Some(policy), Some(publisher), None, None, None, true, false).await
     }
 
     pub async fn with_realtime(
         policy: HandshakePolicy,
         valkey_url: &str,
     ) -> Result<Self, ServiceError> {
-        Self::configured(Some(policy), None, Some(valkey_url), None, false).await
+        Self::configured(
+            Some(policy),
+            None,
+            Some(valkey_url),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
     }
 
     async fn configured(
@@ -91,15 +130,37 @@ impl Application {
         publisher: Option<KafkaPublisher>,
         valkey_url: Option<&str>,
         messages_base_url: Option<&str>,
+        presence_settings: Option<&PresenceSettings>,
         receipts_enabled: bool,
+        attachments_enabled: bool,
     ) -> Result<Self, ServiceError> {
         let lifecycle = Arc::new(Lifecycle::default());
-        let valkey = valkey_url.map(Valkey::new).transpose()?.map(Arc::new);
+        let valkey = valkey_url.map(Valkey::new).transpose()?.map(|valkey| {
+            Arc::new(if presence_settings.is_some() {
+                valkey.with_presence()
+            } else {
+                valkey
+            })
+        });
         let realtime = if let Some(valkey) = &valkey {
             let mut realtime = Realtime::new(valkey.clone());
             if let Some(base_url) = messages_base_url {
                 let messages = Arc::new(Messages::new(base_url)?);
-                realtime = realtime.with_typing(Typing::new(messages, valkey.clone()));
+                realtime =
+                    realtime.with_journal(crate::application::sync::ReadJournal(messages.clone()));
+                realtime = realtime.with_typing(Typing::new(messages.clone(), valkey.clone()));
+                if let Some(settings) = presence_settings {
+                    let profiles = Arc::new(ProfilePresence::new(
+                        &settings.profile_base_url,
+                        &settings.service_token,
+                    )?);
+                    let presence = Arc::new(Presence::new(messages, valkey.clone(), profiles));
+                    let stopping = lifecycle.stopping.clone();
+                    lifecycle
+                        .sessions
+                        .spawn(flush_presence(presence.clone(), stopping));
+                    realtime = realtime.with_presence(presence);
+                }
             }
             let realtime = Arc::new(realtime);
             valkey
@@ -115,6 +176,7 @@ impl Application {
             publisher.clone().start_readiness_probe(lifecycle.clone());
             let limiter = valkey.map(|valkey| valkey as Arc<dyn CommandLimiter>);
             SubmitCommand::new(publisher, limiter, receipts_enabled)
+                .with_attachments(attachments_enabled)
         });
         Ok(Self::build(policy, commands, realtime, lifecycle))
     }
@@ -227,7 +289,9 @@ async fn serve_from_env() -> Result<(), ServiceError> {
         publisher,
         settings.valkey_url.as_deref(),
         settings.messages_base_url.as_deref(),
+        settings.presence.as_ref(),
         settings.receipts_enabled,
+        settings.attachments_enabled,
     )
     .await?;
     let listener = TcpListener::bind((settings.host.as_str(), settings.port)).await?;

@@ -7,7 +7,7 @@ use uuid::{Uuid, Variant};
 mod tests;
 
 const MAX_MESSAGE_TEXT_LENGTH: usize = 4096;
-const MAX_MESSAGE_ATTACHMENTS: usize = 4;
+pub(crate) const MAX_MESSAGE_ATTACHMENTS: usize = 10;
 
 pub(crate) struct Command {
     pub id: Uuid,
