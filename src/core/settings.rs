@@ -19,7 +19,14 @@ pub(crate) struct Settings {
     pub kafka: Option<KafkaSettings>,
     pub valkey_url: Option<String>,
     pub messages_base_url: Option<String>,
+    pub presence: Option<PresenceSettings>,
     pub receipts_enabled: bool,
+    pub attachments_enabled: bool,
+}
+
+pub(crate) struct PresenceSettings {
+    pub profile_base_url: String,
+    pub service_token: String,
 }
 
 pub(crate) struct WebsocketSettings {
@@ -66,6 +73,11 @@ impl Settings {
         if messages_base_url.is_some() && valkey_url.is_none() {
             return Err("WS_MESSAGES_BASE_URL requires WS_VALKEY_URL".into());
         }
+        let presence = if gateway {
+            presence_settings(messages_base_url.is_some())?
+        } else {
+            None
+        };
         let (host, port) = listen_address()?;
         if matches!(kafka, Some(KafkaSettings::Loopback(_)))
             && !host
@@ -87,9 +99,28 @@ impl Settings {
             kafka,
             valkey_url,
             messages_base_url,
+            presence,
             receipts_enabled: gateway && flag("MESSAGING_RECEIPT_WRITES_ENABLED", false)?,
+            attachments_enabled: gateway && flag("WS_MESSAGE_ATTACHMENTS_ENABLED", false)?,
         })
     }
+}
+
+fn presence_settings(has_messages: bool) -> Result<Option<PresenceSettings>, ServiceError> {
+    let Some(service_token) = value("WS_PROFILE_PRESENCE_TOKEN")?.filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let profile_base_url = value("WS_PROFILE_BASE_URL")?
+        .filter(|url| !url.is_empty())
+        .ok_or("WS_PROFILE_PRESENCE_TOKEN requires WS_PROFILE_BASE_URL")?;
+    if !has_messages {
+        return Err("WS_PROFILE_PRESENCE_TOKEN requires WS_MESSAGES_BASE_URL".into());
+    }
+    Ok(Some(PresenceSettings {
+        profile_base_url,
+        service_token,
+    }))
 }
 
 pub(crate) fn dispatcher_group() -> Result<String, ServiceError> {

@@ -1,5 +1,7 @@
+mod presence;
 mod protocol;
 mod session;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod typing;
@@ -25,6 +27,7 @@ use axum::{
 
 // JSON surrogate pairs can take 12 bytes for one of the 4096 allowed characters.
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024 + MAX_FRAME_BYTES;
 
 pub(crate) struct Handshake {
     origins: HashSet<HeaderValue>,
@@ -120,7 +123,7 @@ async fn upgrade(
     let access_token = endpoint
         .realtime
         .as_ref()
-        .and_then(|realtime| realtime.typing())
+        .filter(|realtime| realtime.typing().is_some() || realtime.journal().is_some())
         .and_then(|_| access_cookie(&headers).map(str::to_owned));
     let task = endpoint.lifecycle.sessions.token();
     let connection = match &endpoint.realtime {
@@ -131,7 +134,7 @@ async fn upgrade(
         .max_frame_size(MAX_FRAME_BYTES)
         .max_message_size(MAX_FRAME_BYTES)
         .write_buffer_size(0)
-        .max_write_buffer_size(MAX_FRAME_BYTES * 2)
+        .max_write_buffer_size(MAX_WRITE_BYTES)
         .on_upgrade(move |socket| async move {
             let _task = task;
             match connection {

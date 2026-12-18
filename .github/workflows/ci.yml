@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_call:
   pull_request:
-    branches: [dev, prod, main]
+    branches: [dev, prod]
   push:
-    branches: [dev, prod, main]
+    branches: [dev, prod]
   workflow_dispatch:
 
 permissions:

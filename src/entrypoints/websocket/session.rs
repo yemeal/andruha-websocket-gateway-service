@@ -6,7 +6,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Endpoint, protocol, typing};
+use super::{Endpoint, presence, protocol, sync, typing};
 use crate::{
     application::{
         realtime::{Connection, Notice},
@@ -43,19 +43,41 @@ pub(super) async fn maintain(
     let subscription = connection
         .as_ref()
         .map(|connection| connection.subscription.clone());
+    let mut presence = endpoint
+        .realtime
+        .as_ref()
+        .and_then(|realtime| realtime.presence())
+        .zip(access_token)
+        .zip(connection.as_ref())
+        .map(|((presence, token), connection)| {
+            presence::PresenceSession::new(presence, token, connection.route, session.expires_at)
+        });
+    let mut typing = endpoint
+        .realtime
+        .as_ref()
+        .and_then(|realtime| realtime.typing())
+        .zip(access_token)
+        .map(|(typing, token)| typing::TypingSession::new(typing, token));
     let result = tokio::select! {
         biased;
         _ = sleep_until(expires_at) => Err(End::Close(4401, "auth.token_expired")),
         _ = endpoint.lifecycle.stopping.cancelled() => Err(End::Close(1012, "transport.shutdown")),
         _ = cancelled(subscription) => Err(End::Close(1013, "transport.realtime_unavailable")),
         _ = cancelled(overflow) => Err(End::Close(1013, "transport.slow_client")),
-        result = drive(&mut socket, &session, endpoint, connection.as_mut(), access_token) => result,
+        result = drive(&mut socket, &session, endpoint, connection.as_mut(), &mut typing, &mut presence, access_token) => result,
     };
+    let confirmed_close = result.is_ok();
     if let Err(End::Close(code, reason)) = result {
         send_close(&mut socket, code, reason).await;
     }
     if let Some(connection) = connection {
-        connection.unregister().await;
+        if let Some(typing) = typing.as_mut() {
+            typing.clear(&connection).await;
+        }
+        connection.unregister(confirmed_close).await;
+    }
+    if let Some(presence) = presence.as_mut() {
+        presence.clear().await;
     }
 }
 
@@ -71,14 +93,16 @@ async fn drive(
     session: &Session,
     endpoint: &Endpoint,
     mut connection: Option<&mut Connection>,
+    typing: &mut Option<typing::TypingSession<'_>>,
+    presence_session: &mut Option<presence::PresenceSession<'_>>,
     access_token: Option<&str>,
 ) -> Result<(), End> {
-    let mut typing = endpoint
+    let mut journal = endpoint
         .realtime
         .as_ref()
-        .and_then(|realtime| realtime.typing())
+        .and_then(|realtime| realtime.journal())
         .zip(access_token)
-        .map(|(typing, token)| typing::TypingSession::new(typing, token));
+        .map(|(reader, token)| sync::JournalSession::new(reader, token));
     if let Some(connection) = &connection {
         let receipts_available = endpoint
             .commands
@@ -92,8 +116,17 @@ async fn drive(
                 "receiptsAvailable": receipts_available,
             },
         });
+        if journal.is_some() {
+            ready["payload"]["syncAvailable"] = true.into();
+        }
         if typing.is_some() {
             ready["payload"]["typingAvailable"] = true.into();
+            ready["payload"]["typingListAvailable"] = true.into();
+            ready["payload"]["typingGroupAvailable"] = true.into();
+        }
+        if presence_session.is_some() {
+            ready["payload"]["presenceAvailable"] = true.into();
+            ready["payload"]["presenceListAvailable"] = true.into();
         }
         send(socket, Message::Text(ready.to_string().into())).await?;
     }
@@ -111,15 +144,55 @@ async fn drive(
                     Some(Ok(Message::Pong(pong))) => {
                         if heartbeat.confirm(&pong)
                             && let Some(connection) = &connection
-                            && connection.refresh().await.is_err()
                         {
-                            return Err(End::Close(1013, "transport.realtime_unavailable"));
+                            if connection.refresh().await.is_err() {
+                                return Err(End::Close(1013, "transport.realtime_unavailable"));
+                            }
+                            if let Some(typing) = typing.as_mut() {
+                                typing.refresh(connection).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        let input = match protocol::Frame::parse(text.as_str()).map(protocol::Frame::into_typing) {
+                        let frame = protocol::Frame::parse(text.as_str());
+                        if let Some(protocol::Frame::Sync { request_id, payload }) = frame {
+                            let code = match journal.as_mut() {
+                                Some(reader) => {
+                                    if reader.start(request_id, payload.cursor) {
+                                        continue;
+                                    }
+                                    "transport.busy"
+                                }
+                                None => "transport.unavailable",
+                            };
+                            let reply = protocol::error(Some(request_id), code, true);
+                            send(socket, Message::Text(reply.to_string().into())).await?;
+                            continue;
+                        }
+                        if let Some(protocol::Frame::PresenceListWatch { request_id, payload }) = frame {
+                            if let Some(presence) = presence_session.as_mut() {
+                                let reply = presence.watch_list(request_id, &payload.dialog_ids).await;
+                                if Instant::now() >= expires_at {
+                                    return Err(End::Close(4401, "auth.token_expired"));
+                                }
+                                send(socket, Message::Text(reply.to_string().into())).await?;
+                            }
+                            continue;
+                        }
+                        if let Some(protocol::Frame::PresenceWatch { request_id, payload }) = frame {
+                            if let Some(presence) = presence_session.as_mut() {
+                                let direct_peer = payload.dialog_id.and_then(|dialog| typing.as_ref()?.peer_in(dialog));
+                                let reply = presence.handle(request_id, payload, direct_peer).await;
+                                if Instant::now() >= expires_at {
+                                    return Err(End::Close(4401, "auth.token_expired"));
+                                }
+                                send(socket, Message::Text(reply.to_string().into())).await?;
+                            }
+                            continue;
+                        }
+                        let input = match frame.map(protocol::Frame::into_typing) {
                             Some(Ok(request)) => {
-                                if let (Some(typing), Some(connection)) = (&mut typing, &connection)
+                                if let (Some(typing), Some(connection)) = (typing.as_mut(), &connection)
                                     && let Some(reply) = typing.handle(connection, request).await
                                 {
                                     send(socket, Message::Text(reply.to_string().into())).await?;
@@ -142,8 +215,18 @@ async fn drive(
                     Some(Ok(Message::Binary(_))) => {
                         return Err(End::Close(1013, "transport.unavailable"));
                     }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return Ok(()),
+                    Some(Ok(Message::Close(_))) => return Ok(()),
+                    Some(Err(_)) | None => return Err(End::PeerGone),
                 }
+            }
+            reply = sync::receive(journal.as_mut()) => {
+                if Instant::now() >= expires_at {
+                    return Err(End::Close(4401, "auth.token_expired"));
+                }
+                send(socket, Message::Text(reply.into())).await?;
+            }
+            change = presence::receive(presence_session.as_mut()) => {
+                send(socket, Message::Text(change.to_string().into())).await?;
             }
             outbound = receive(connection.as_deref_mut()) => {
                 let text = match outbound {
@@ -151,8 +234,7 @@ async fn drive(
                         serde_json::to_string(&notice).expect("notice has only serializable fields")
                     }
                     Some(Outbound::Typing(change)) => {
-                        let watch = typing.as_ref().and_then(typing::TypingSession::dialog_id);
-                        let Some(notification) = typing::notification(change, watch) else {
+                        let Some(notification) = typing.as_ref().and_then(|watch| watch.notification(change)) else {
                             continue;
                         };
                         notification.to_string()
