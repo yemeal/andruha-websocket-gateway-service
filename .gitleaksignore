@@ -1,2 +1,4 @@
 # Valkey image tag in CI.
 4c50d12db66389946a40539958c4a7bd8cad0318:.github/workflows/ci.yml:generic-api-key:104
+# The same Valkey image tag after squash merge into main (#6).
+b165223992b3103e8925524752baf10c3dd79f67:.github/workflows/ci.yml:generic-api-key:103
