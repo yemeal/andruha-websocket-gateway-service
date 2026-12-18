@@ -12,6 +12,7 @@ pub(crate) struct SubmitCommand {
     publisher: Arc<dyn CommandPublisher>,
     limiter: Option<Arc<dyn CommandLimiter>>,
     receipts_enabled: bool,
+    attachments_enabled: bool,
 }
 
 pub(crate) enum SubmitCommandError {
@@ -37,7 +38,13 @@ impl SubmitCommand {
             publisher,
             limiter,
             receipts_enabled,
+            attachments_enabled: false,
         }
+    }
+
+    pub fn with_attachments(mut self, enabled: bool) -> Self {
+        self.attachments_enabled = enabled;
+        self
     }
 
     pub fn receipts_available(&self) -> bool {
@@ -53,7 +60,9 @@ impl SubmitCommand {
         payload: CommandPayload,
     ) -> Result<CommandAccepted, SubmitCommandError> {
         match &payload {
-            CommandPayload::Send { content, .. } if !content.attachment_ids().is_empty() => {
+            CommandPayload::Send { content, .. }
+                if !self.attachments_enabled && !content.attachment_ids().is_empty() =>
+            {
                 return Err(SubmitCommandError::AttachmentsDisabled);
             }
             CommandPayload::Receipt { .. } if !self.receipts_enabled => {

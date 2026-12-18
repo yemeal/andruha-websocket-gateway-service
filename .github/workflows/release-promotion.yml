@@ -1,0 +1,18 @@
+name: Release promotion
+on:
+  pull_request:
+    branches: [prod]
+permissions:
+  contents: read
+jobs:
+  promotion:
+    name: Release promotion
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require promotion from the same repository
+        env:
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          test "$HEAD_REPOSITORY" = "$GITHUB_REPOSITORY"
+          test "$HEAD_BRANCH" = dev

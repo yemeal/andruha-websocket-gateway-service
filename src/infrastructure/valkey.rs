@@ -12,6 +12,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod group_typing;
+mod presence;
+
 use crate::{
     ServiceError,
     application::{
@@ -21,7 +24,7 @@ use crate::{
         realtime::{
             Delivery, Lease, Realtime, Route, RouteOperation, RouteRegistry, RouteUnavailable,
         },
-        typing::TypingChange,
+        typing::{GroupTyping, TypingChange},
     },
     core::lifecycle::Lifecycle,
 };
@@ -60,6 +63,15 @@ return 0
 "#;
 
 const ROUTE_NOTICE: &str = r#"
+if KEYS[2] then
+    local revision = tonumber(redis.call('GET', KEYS[2])) or 0
+    local expected = tonumber(ARGV[3])
+    if ARGV[4] == 'advance' then
+        if expected >= revision then redis.call('SET', KEYS[2], expected, 'PX', ARGV[5]) end
+    elseif revision ~= expected then
+        return 0
+    end
+end
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local key = KEYS[1]
@@ -74,23 +86,11 @@ for _, route in ipairs(redis.call('ZRANGE', key, 0, -1)) do
 end
 return recipients
 "#;
-const UPDATE_ROUTE: &str = r#"
-local key, member, operation = KEYS[1], ARGV[1], ARGV[2]
-if operation == 'remove' then
-    redis.call('ZREM', key, member)
-    return 1
-end
-local time = redis.call('TIME')
-local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
-local ttl = tonumber(ARGV[3])
-redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
-if operation == 'refresh' and not redis.call('ZSCORE', key, member) then
-    return 0
-end
-redis.call('ZADD', key, now + ttl, member)
-redis.call('PEXPIRE', key, ttl)
-return 1
-"#;
+const UPDATE_ROUTE: &str = concat!(
+    include_str!("presence/common.lua"),
+    "\n",
+    include_str!("presence/update_route.lua")
+);
 
 pub(crate) struct Valkey {
     client: Client,
@@ -98,6 +98,13 @@ pub(crate) struct Valkey {
     update_route: Script,
     route_notice: Script,
     reserve_command: Script,
+    presence: Option<presence::PresenceScripts>,
+    watch_group_typing: Script,
+}
+
+enum GroupRouting {
+    Advance(GroupTyping),
+    Current(GroupTyping),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +128,14 @@ impl Valkey {
             update_route: Script::new(UPDATE_ROUTE),
             route_notice: Script::new(ROUTE_NOTICE),
             reserve_command: Script::new(RESERVE_COMMAND),
+            presence: None,
+            watch_group_typing: Script::new(group_typing::WATCH_GROUP),
         })
+    }
+
+    pub fn with_presence(mut self) -> Self {
+        self.presence = Some(presence::PresenceScripts::new());
+        self
     }
 
     async fn manager(&self) -> redis::RedisResult<ConnectionManager> {
@@ -148,23 +162,46 @@ impl Valkey {
         matches!(timeout(VALKEY_TIMEOUT, self.ping()).await, Ok(Ok(())))
     }
 
-    pub async fn route(&self, delivery: &Delivery) -> Result<usize, RouteUnavailable> {
+    pub async fn route(
+        &self,
+        delivery: &Delivery,
+        group: Option<GroupTyping>,
+    ) -> Result<usize, RouteUnavailable> {
         let payload = serde_json::to_vec(delivery).expect("delivery has only serializable fields");
-        self.route_payload(delivery.target_user, payload, VALKEY_TIMEOUT)
-            .await
+        self.route_payload(
+            routes_key(delivery.target_user),
+            payload,
+            VALKEY_TIMEOUT,
+            group.map(GroupRouting::Advance),
+        )
+        .await
     }
 
     async fn route_payload(
         &self,
-        target_user: Uuid,
+        key: String,
         payload: Vec<u8>,
         deadline: Duration,
+        revision: Option<GroupRouting>,
     ) -> Result<usize, RouteUnavailable> {
         let routing = async {
-            self.route_notice
-                .key(routes_key(target_user))
+            let mut routing = self.route_notice.prepare_invoke();
+            routing
+                .key(key)
                 .arg(format!("{KEY_PREFIX}:gateway:"))
-                .arg(payload)
+                .arg(payload);
+            if let Some(revision) = revision {
+                let (group, operation) = match revision {
+                    GroupRouting::Advance(group) => (group, "advance"),
+                    GroupRouting::Current(group) => (group, "check"),
+                };
+                routing
+                    .key(group_typing::revision_key(group.dialog_id))
+                    .arg(group.revision)
+                    .arg(operation)
+                    .arg(LEASE_MILLIS * 2);
+            }
+            routing
                 .invoke_async::<usize>(&mut self.manager().await?)
                 .await
         };
@@ -252,11 +289,18 @@ async fn receive(subscription: PubSub, realtime: &Realtime) {
                 } else if let Ok(delivery) = serde_json::from_slice::<TypingDelivery>(payload) {
                     realtime.deliver_typing(delivery.target_user, TypingChange {
                         dialog_id: delivery.dialog_id,
+                        group_revision: None,
                         user_id: delivery.user_id,
                         lease_id: delivery.lease_id,
                         started: delivery.started,
                         expires_at: delivery.expires_at,
                     });
+                } else if let Ok(delivery) = serde_json::from_slice::<group_typing::GroupDelivery>(payload) {
+                    delivery.deliver(realtime);
+                } else if let Ok(change) = serde_json::from_slice::<presence::PresenceDelivery>(payload) {
+                    if let Some(presence) = realtime.presence() {
+                        presence.deliver(change.into());
+                    }
                 } else {
                     tracing::warn!("websocket_valkey_notice_invalid");
                 }
@@ -282,28 +326,57 @@ impl TypingPublisher for Valkey {
                 expires_at: change.expires_at,
             })
             .map_err(|_| TypingUnavailable)?;
-            self.route_payload(recipient, payload, TYPING_PUBLISH_TIMEOUT)
+            self.route_payload(routes_key(recipient), payload, TYPING_PUBLISH_TIMEOUT, None)
                 .await
                 .map(|_| ())
                 .map_err(|_| TypingUnavailable)
         })
     }
+
+    fn publish_group(&self, group: GroupTyping, change: TypingChange) -> TypingOperation<'_, ()> {
+        Box::pin(self.route_group_typing(group, change))
+    }
+
+    fn watch_group(
+        &self,
+        group: GroupTyping,
+        route: Route,
+        renew: bool,
+    ) -> TypingOperation<'_, bool> {
+        Box::pin(self.watch_group_typing(group, route, renew))
+    }
+
+    fn unwatch_group(&self, group: GroupTyping, route: Route) -> TypingOperation<'_, ()> {
+        Box::pin(self.unwatch_group_typing(group, route))
+    }
 }
 
 impl RouteRegistry for Valkey {
     fn update(&self, route: Route, lease: Lease) -> RouteOperation<'_, ()> {
+        let operation = match lease {
+            Lease::Register => "register",
+            Lease::Refresh => "refresh",
+            Lease::Remove => "remove",
+        };
+        self.write_route(route, operation)
+    }
+
+    fn close(&self, route: Route, confirmed: bool) -> RouteOperation<'_, ()> {
+        self.write_route(route, if confirmed { "close" } else { "remove" })
+    }
+}
+
+impl Valkey {
+    fn write_route(&self, route: Route, operation: &'static str) -> RouteOperation<'_, ()> {
         Box::pin(async move {
-            let operation = match lease {
-                Lease::Register => "register",
-                Lease::Refresh => "refresh",
-                Lease::Remove => "remove",
-            };
             let update = async {
                 self.update_route
                     .key(routes_key(route.user))
                     .arg(format!("{}:{}", route.node, route.connection))
                     .arg(operation)
                     .arg(LEASE_MILLIS)
+                    .arg(route.user.to_string())
+                    .arg(u8::from(self.presence.is_some()))
                     .invoke_async::<bool>(&mut self.manager().await?)
                     .await
             };
