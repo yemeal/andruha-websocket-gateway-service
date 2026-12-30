@@ -191,34 +191,24 @@ jobs:
       - quality-and-tests
       - dependency-audit
       - secret-scan
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      packages: read
+    outputs:
+      digest: ${{ steps.runtime.outputs.digest }}
+      key: ${{ steps.runtime.outputs.key }}
+      origin: ${{ steps.runtime.outputs.origin }}
+      reused: ${{ steps.runtime.outputs.reused }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Build runtime image
-        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with:
-          source: .
-          files: compose.build.yml
-          targets: websocket-gateway-service
-          load: true
-          set: |
-            websocket-gateway-service.tags=${{ env.IMAGE_NAME }}
-            websocket-gateway-service.cache-from=type=gha
-            websocket-gateway-service.cache-to=type=gha,mode=max
-      - name: Export built image
-        run: docker image save --output "${RUNNER_TEMP}/runtime-image.tar" "${IMAGE_NAME}"
-      - name: Upload built image
-        uses: actions/upload-artifact@v7
-        with:
-          name: runtime-image
-          path: ${{ runner.temp }}/runtime-image.tar
-          if-no-files-found: error
-          retention-days: ${{ env.BUILD_ARTIFACT_RETENTION_DAYS }}
-          overwrite: true
+      - name: Resolve verified image or build once
+        id: runtime
+        uses: yemeal/andruha-messenger/.github/actions/build-runtime@8d32dd28b9e9f08996bd3d668002d0ef7fc8636f
 
   sast:
     name: SAST (Semgrep)
@@ -315,7 +305,12 @@ jobs:
           name: runtime-image
           path: ${{ runner.temp }}/image
       - name: Load built image
-        run: docker image load --input "${RUNNER_TEMP}/image/runtime-image.tar"
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          docker image load --input "${RUNNER_TEMP}/image/runtime-image.tar"
+          test "$(docker image inspect --platform linux/amd64 "$IMAGE_NAME" --format '{{json .Descriptor}}' | jq -er '.digest')" = "$EXPECTED_DIGEST"
       - name: Set up Trivy
         uses: aquasecurity/setup-trivy@v0.3.1
         with:
@@ -364,7 +359,12 @@ jobs:
           name: runtime-image
           path: ${{ runner.temp }}/image
       - name: Load built image
-        run: docker image load --input "${RUNNER_TEMP}/image/runtime-image.tar"
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          docker image load --input "${RUNNER_TEMP}/image/runtime-image.tar"
+          test "$(docker image inspect --platform linux/amd64 "$IMAGE_NAME" --format '{{json .Descriptor}}' | jq -er '.digest')" = "$EXPECTED_DIGEST"
       - name: Smoke-test operational endpoints
         shell: bash
         run: |
@@ -443,3 +443,25 @@ jobs:
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
         run: jq --exit-status 'length > 0 and all(.[]; .result == "success")' <<< "${CI_RESULTS}"
+
+  runtime:
+    name: Runtime
+    needs: [rustfmt, clippy, type-check, repository-checks, architecture, quality-and-tests, dependency-audit, secret-scan, build, sast, image-scan, docker, quality-summary, docker-summary]
+    if: >-
+      success() && github.event_name == 'push' && github.ref_protected &&
+      github.repository == 'yemeal/andruha-websocket-gateway-service' &&
+      github.workflow_ref == format('{0}/.github/workflows/ci.yml@{1}', github.repository, github.ref) &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/prod')
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: yemeal/andruha-messenger/.github/workflows/publish-runtime.yml@8d32dd28b9e9f08996bd3d668002d0ef7fc8636f
+    with:
+      policy_sha: '8d32dd28b9e9f08996bd3d668002d0ef7fc8636f'
+      digest: ${{ needs.build.outputs.digest }}
+      key: ${{ needs.build.outputs.key }}
+      reused: ${{ needs.build.outputs.reused }}
+      origin: ${{ needs.build.outputs.origin }}

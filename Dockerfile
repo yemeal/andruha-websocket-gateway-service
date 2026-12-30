@@ -1,6 +1,15 @@
 # syntax=docker/dockerfile:1
 FROM rust-base AS base
-RUN apt-get update --error-on=any \
+# CI selects signed Debian indexes by timestamp. Local builds keep the live mirror.
+ARG DEBIAN_SNAPSHOT
+RUN if [ -n "${DEBIAN_SNAPSHOT}" ]; then \
+        printf '%s\n' \
+          "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ bookworm main" \
+          "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ bookworm-updates main" \
+          "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ bookworm-security main" \
+          > /etc/apt/sources.list && rm /etc/apt/sources.list.d/debian.sources || exit 1; \
+    fi \
+    && apt-get update --error-on=any \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes --with-new-pkgs --no-install-recommends \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake g++ make pkg-config libssl-dev zlib1g-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
